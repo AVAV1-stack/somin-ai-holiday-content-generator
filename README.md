@@ -1,36 +1,30 @@
 # AI Holiday Content Generator
 
-Small CLI that (1) asks for a holiday or campaign angle, (2) loads audience **insights** from the SoMin API (`GET /api/insights`), (3) lets you pick an insight by number, and (4) asks **Google Gemini** to write ad copy that merges the holiday context with the selected audience summary.
+CLI tool that:
+
+- asks for a **holiday / campaign angle**
+- fetches **audience insights** from the real **SoMin API** (`GET /api/insights?workspace=…`)
+- lets you select an insight (title + summary)
+- generates a **unique ad message** with **Gemini**, combining holiday context + the chosen audience profile
 
 ## Prerequisites
 
 - Python **3.11+** (3.12 recommended)
 - Valid **SoMin** JWT and workspace id
-- The **HTTPS origin** of your SoMin deployment (see below — the PDF only documents path `/api`, not the hostname)
+- SoMin API base URL (for this assignment: `https://cloud.somin.ai`)
 - **Gemini** API key ([Google AI Studio](https://aistudio.google.com/apikey))
 
 ## Environment variables
 
 | Variable | Description |
 |----------|-------------|
-| `SOMIN_API_BASE_URL` | **Origin** of the API (e.g. `https://analytics.example.com`). The client calls `{origin}/api/insights`. You may paste a longer URL; only scheme + host (and port) are kept. |
-| `SOMIN_DOCS_URL` | **Optional alternative** if `SOMIN_API_BASE_URL` is empty. Set to the full browser URL of the OpenAPI UI (the assignment mentions `/api#`), e.g. `https://analytics.example.com/api#`. Same as `SOMIN_OPENAPI_URL`. |
+| `SOMIN_API_BASE_URL` | SoMin API origin. Set to `https://cloud.somin.ai` |
 | `SOMIN_API_TOKEN` | JWT sent as `Authorization: Bearer …` |
 | `WORKSPACE_ID` | Integer workspace id (required query parameter `workspace`) |
 | `GEMINI_API_KEY` | Google Gemini API key |
 | `GEMINI_MODEL` | Optional. Default `gemini-2.5-flash` (the CLI will auto-fallback if a model returns 404). |
 
 **Do not commit secrets.** Copy `.env.example` to `.env` and fill values locally. If credentials were ever pasted into a chat or ticket, rotate them.
-
-### Finding the API hostname when you only have `/api` in the PDF
-
-The integration guide describes routes relative to **`/api`** (e.g. `GET /api/insights`). The **host** is deployment-specific and is not in that excerpt. Use one of these:
-
-1. **Swagger / OpenAPI tab** — If your manager or invite email gave you a link to the docs (same document mentions HTML at `/api#`), copy that entire URL into `SOMIN_DOCS_URL`. The CLI strips it to `https://hostname` and calls `https://hostname/api/insights`.
-2. **JWT payload** — Decode the middle segment of your JWT (e.g. [jwt.io](https://jwt.io), offline) and check the **`iss`** (issuer) field. Sometimes it is an `https://…` URL whose host matches the API; if it is only an auth server, ask SoMin for the analytics API origin.
-3. **Your contact** — Ask: “What is the base URL (origin) for HTTPS requests to `GET /api/insights`?”
-
-Without the correct origin, requests cannot succeed; the token alone is not enough.
 
 ## Local setup
 
@@ -60,6 +54,13 @@ python -m holiday_ai.main
 ```
 
 Follow the prompts: holiday text → choose an insight number → read the generated copy.
+
+## How this meets the evaluation criteria
+
+- **Functionality**: authenticates to SoMin with Bearer JWT, parses JSON-LD (`member` / `hydra:member`), then generates copy via Gemini.
+- **Code quality**: SoMin client (`holiday_ai/somin_client.py`), LLM logic (`holiday_ai/gemini_llm.py`), and CLI (`holiday_ai/cli.py`) are separated.
+- **Error handling**: handles common SoMin errors (401/422/429), network errors, and Gemini errors with readable messages.
+- **Prompt engineering**: prompt injects holiday context + selected insight summary and constrains output to ad copy only.
 
 ## Docker
 
