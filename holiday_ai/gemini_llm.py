@@ -14,6 +14,84 @@ class LLMGenerationError(Exception):
         self.body = body
 
 
+def _ends_cleanly(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return True
+    return t[-1] in ".!?"
+
+
+def _generate_content(
+    *,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    user_text: str,
+    temperature: float,
+    top_p: float,
+    max_output_tokens: int,
+    timeout: float,
+) -> tuple[str, str | None, str]:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+        "generationConfig": {
+            "temperature": temperature,
+            "topP": top_p,
+            "maxOutputTokens": max_output_tokens,
+        },
+    }
+
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            response = client.post(url, params={"key": api_key}, json=payload)
+    except httpx.RequestError as exc:
+        raise LLMGenerationError(f"Could not reach Gemini API: {exc}") from exc
+
+    body_text = response.text
+    if response.status_code >= 400:
+        raise LLMGenerationError(
+            f"Gemini API error HTTP {response.status_code}.",
+            status_code=response.status_code,
+            body=body_text[:4000],
+        )
+
+    try:
+        data = response.json()
+    except json.JSONDecodeError as exc:
+        raise LLMGenerationError(
+            "Gemini returned non-JSON; cannot read completion.",
+            status_code=response.status_code,
+            body=body_text[:2000],
+        ) from exc
+
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise LLMGenerationError(
+            "Gemini returned no candidates (empty or blocked). "
+            f"Raw: {json.dumps(data)[:1500]}",
+            status_code=response.status_code,
+            body=body_text[:2000],
+        )
+
+    finish_reason = (candidates[0] or {}).get("finishReason")
+    parts = ((((candidates[0] or {}).get("content") or {}).get("parts")) or [])
+    chunks: list[str] = []
+    for part in parts:
+        if isinstance(part, dict) and "text" in part:
+            chunks.append(str(part["text"]))
+    result = "".join(chunks).strip()
+    if not result:
+        raise LLMGenerationError(
+            "Gemini returned a candidate with no text parts.",
+            status_code=response.status_code,
+            body=body_text[:2000],
+        )
+
+    return result, (str(finish_reason) if finish_reason is not None else None), body_text
+
+
 def _friendly_gemini_error(body: str | None, status_code: int | None) -> tuple[str, str | None]:
     """
     Return (headline, hint) derived from Gemini's JSON error when possible.
@@ -97,76 +175,21 @@ def generate_marketing_copy(
     Calls Gemini generateContent. Model default follows current stable flash naming;
     override with GEMINI_MODEL env in caller if needed.
     """
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    payload = {
-        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {
-                        "text": build_user_prompt(
-                            holiday_description=holiday_description,
-                            audience_title=audience_title,
-                            audience_summary=audience_summary,
-                        )
-                    }
-                ],
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.85,
-            "topP": 0.95,
-            "maxOutputTokens": 1024,
-        },
-    }
-
-    try:
-        with httpx.Client(timeout=timeout) as client:
-            response = client.post(url, params={"key": api_key}, json=payload)
-    except httpx.RequestError as exc:
-        raise LLMGenerationError(f"Could not reach Gemini API: {exc}") from exc
-
-    text = response.text
-    if response.status_code >= 400:
-        raise LLMGenerationError(
-            f"Gemini API error HTTP {response.status_code}.",
-            status_code=response.status_code,
-            body=text[:4000],
-        )
-
-    try:
-        data = response.json()
-    except json.JSONDecodeError as exc:
-        raise LLMGenerationError(
-            "Gemini returned non-JSON; cannot read completion.",
-            status_code=response.status_code,
-            body=text[:2000],
-        ) from exc
-
-    candidates = data.get("candidates") or []
-    if not candidates:
-        raise LLMGenerationError(
-            "Gemini returned no candidates (empty or blocked). "
-            f"Raw: {json.dumps(data)[:1500]}",
-            status_code=response.status_code,
-            body=text[:2000],
-        )
-
-    parts = (
-        (((candidates[0] or {}).get("content") or {}).get("parts")) or []
+    user_text = build_user_prompt(
+        holiday_description=holiday_description,
+        audience_title=audience_title,
+        audience_summary=audience_summary,
     )
-    chunks: list[str] = []
-    for part in parts:
-        if isinstance(part, dict) and "text" in part:
-            chunks.append(str(part["text"]))
-    result = "".join(chunks).strip()
-    if not result:
-        raise LLMGenerationError(
-            "Gemini returned a candidate with no text parts.",
-            status_code=response.status_code,
-            body=text[:2000],
-        )
+    result, _finish_reason, _raw = _generate_content(
+        api_key=api_key,
+        model=model,
+        system_prompt=SYSTEM_PROMPT,
+        user_text=user_text,
+        temperature=0.85,
+        top_p=0.95,
+        max_output_tokens=1024,
+        timeout=timeout,
+    )
     return result
 
 
@@ -195,21 +218,81 @@ def generate_marketing_copy_with_fallback(
             continue
         tried.append(m)
         try:
-            return generate_marketing_copy(
+            draft, finish_reason, _raw = _generate_content(
                 api_key=api_key,
-                holiday_description=holiday_description,
-                audience_title=audience_title,
-                audience_summary=audience_summary,
                 model=m,
+                system_prompt=SYSTEM_PROMPT,
+                user_text=build_user_prompt(
+                    holiday_description=holiday_description,
+                    audience_title=audience_title,
+                    audience_summary=audience_summary,
+                ),
+                temperature=0.85,
+                top_p=0.95,
+                max_output_tokens=1024,
                 timeout=timeout,
             )
+
+            # If Gemini cuts off, do a few quick continuation calls and stitch.
+            combined = draft.strip()
+            max_continuations = 3
+            continuations_used = 0
+            while continuations_used < max_continuations and (
+                (finish_reason or "").upper() == "MAX_TOKENS" or not _ends_cleanly(combined)
+            ):
+                continuation_prompt = (
+                    "Continue and finish the SAME ad copy below. "
+                    "Output ONLY the continuation (no repeating previous text). "
+                    "End with a complete sentence.\n\n"
+                    f"AD COPY SO FAR:\n{combined}\n"
+                )
+                cont, finish_reason, _raw2 = _generate_content(
+                    api_key=api_key,
+                    model=m,
+                    system_prompt=SYSTEM_PROMPT,
+                    user_text=continuation_prompt,
+                    temperature=0.5,
+                    top_p=0.9,
+                    max_output_tokens=256,
+                    timeout=timeout,
+                )
+                combined = (combined.rstrip() + " " + cont.lstrip()).strip()
+                continuations_used += 1
+
+            # If it still doesn't end cleanly, ask Gemini to rewrite the full copy
+            # into a complete, short final version (prevents hanging commas).
+            if not _ends_cleanly(combined):
+                rewrite_prompt = (
+                    "Rewrite the ad copy below into ONE final version that ends with a complete sentence. "
+                    "Keep the same meaning and tone, do not add new facts. "
+                    "Target ~60–90 words total (headline optional).\n\n"
+                    f"AD COPY TO REWRITE:\n{combined}\n"
+                )
+                rewritten, _fr3, _raw3 = _generate_content(
+                    api_key=api_key,
+                    model=m,
+                    system_prompt=SYSTEM_PROMPT,
+                    user_text=rewrite_prompt,
+                    temperature=0.3,
+                    top_p=0.9,
+                    max_output_tokens=512,
+                    timeout=timeout,
+                )
+                combined = rewritten.strip()
+
+                # Absolute last resort: ensure the output ends with a sentence terminator.
+                if combined and not _ends_cleanly(combined):
+                    combined = combined.rstrip(",;:- ") + "."
+
+            return combined
+
         except LLMGenerationError as exc:
             if exc.status_code == 404:
                 continue
             raise
     raise LLMGenerationError(
         "Gemini models unavailable for this API key. "
-        f"Tried: {', '.join(tried)}. Set GEMINI_MODEL to an available model or use Groq (LLM_PROVIDER=groq).",
+        f"Tried: {', '.join(tried)}. Set GEMINI_MODEL to an available model.",
         status_code=404,
         body=None,
     )
